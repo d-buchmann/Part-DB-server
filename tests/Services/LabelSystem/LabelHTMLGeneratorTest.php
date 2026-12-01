@@ -28,6 +28,7 @@ use App\Entity\Parts\Part;
 use App\Services\LabelSystem\LabelExampleElementsGenerator;
 use App\Services\LabelSystem\LabelGenerator;
 use App\Services\LabelSystem\LabelHTMLGenerator;
+use App\Services\LabelSystem\LabelSheetProvider;
 use Dompdf\Frame;
 use Jbtronics\DompdfFontLoaderBundle\Services\DompdfFactoryInterface;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
@@ -675,6 +676,43 @@ final class LabelHTMLGeneratorTest extends KernelTestCase
         $this->assertGreaterThanOrEqual($boxes['img']['bottom'] - 0.01, $boxes['p2']['top']);
     }
 
+    public function testBarcodeLayoutsOnSheet(): void
+    {
+        //On a sheet, labels use the same barcode layouts as single labels. A 100x30mm sheet with two 50x30mm labels and
+        //no margins places the first label at the top left corner, so the positions are the same as on a single label.
+        $lines = '<p>First line</p><p>Second line</p><p>Third line</p>';
+        $options = (new LabelOptions())->setWidth(50)->setHeight(30)->setBarcodeType(BarcodeType::CODE128)->setLines($lines);
+        $options->setGridColumns(2)->setGridRows(1)->setPageWidth(100)->setPageHeight(30);
+
+        //Without a size, the 1D barcode follows the text instead of covering it
+        $layout = $this->renderBarcodeLayout($options);
+        $this->assertCount(3, $layout['lines']);
+        $this->assertGreaterThanOrEqual(max(array_column($layout['lines'], 1)) - 0.01, $layout['barcode'][0]);
+        $this->assertLessThanOrEqual(30 - 3.175 + 0.01, $layout['caption'][1]);
+
+        //With a size, the table layout is used, with the barcode below the text
+        $options->setBarcodeSize(30);
+        $html = $this->service->getLabelHTML($options, [$this->getExamplePart()]);
+        $this->assertStringContainsString('<table class="label-layout', $html);
+        $this->assertStringContainsString('width: 30mm', $html);
+        $layout = $this->renderBarcodeLayout($options);
+        $this->assertGreaterThanOrEqual(max(array_column($layout['lines'], 1)) - 0.01, $layout['barcode'][0]);
+    }
+
+    public function testBarcodePlaceholderOnSheet(): void
+    {
+        //A barcode placed inside the lines replaces the default layout on sheets too, so the label has only that barcode
+        $lines = '<p><img src="'.LabelHTMLGenerator::BARCODE_IMAGE_SRC_PREFIX.';base64,AAAA" width="64" height="64">Test</p>';
+        $options = (new LabelOptions())->setWidth(50)->setHeight(30)->setBarcodeType(BarcodeType::QR)->setBarcodeSize(15)->setLines($lines);
+        $options->setGridColumns(2)->setGridRows(1)->setPageWidth(100)->setPageHeight(30);
+        $html = $this->service->getLabelHTML($options, [$this->getExamplePart()]);
+
+        $this->assertStringContainsString('class="sheet-label"', $html);
+        $this->assertStringNotContainsString(LabelHTMLGenerator::BARCODE_IMAGE_SRC_PREFIX, $html);
+        $this->assertStringContainsString('width: 15mm; height: 15mm;', $html);
+        $this->assertStringNotContainsString('<table class="label-layout', $html);
+    }
+
     public function testDefaultLayoutWithoutPlaceholder(): void
     {
         $options = (new LabelOptions())->setBarcodeType(BarcodeType::QR)->setBarcodeSize(15)->setLines('<p>Test</p>');
@@ -730,7 +768,9 @@ final class LabelHTMLGeneratorTest extends KernelTestCase
     private function renderBarcodeLayout(LabelOptions $options): array
     {
         $dompdf = self::getContainer()->get(DompdfFactoryInterface::class)->create();
-        $dompdf->setPaper(self::getContainer()->get(LabelGenerator::class)->mmToPointsArray($options->getWidth(), $options->getHeight()));
+        //Like LabelGenerator: on a sheet, the page is the whole sheet
+        [$width, $height] = self::getContainer()->get(LabelSheetProvider::class)->getLayout($options)['page'] ?? [$options->getWidth(), $options->getHeight()];
+        $dompdf->setPaper(self::getContainer()->get(LabelGenerator::class)->mmToPointsArray($width, $height));
         $dompdf->loadHtml($this->service->getLabelHTML($options, [$this->getExamplePart()]));
 
         $layout = ['lines' => [], 'barcode' => null, 'caption' => null];
